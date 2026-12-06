@@ -178,7 +178,7 @@ func TestMultiDepotCleanupUnmatched(t *testing.T) {
 	_ = os.WriteFile(stateFile, []byte("{}"), 0644)
 
 	allowedFiles := map[string]bool{
-		filepath.Clean("depot1_game.exe"):   true,
+		filepath.Clean("depot1_game.exe"):    true,
 		filepath.Clean("depot2_content.pak"): true,
 		filepath.Clean("dlc/dlc1.pak"):       true,
 		filepath.Clean("dlc"):                true,
@@ -286,5 +286,80 @@ func TestVerifyIntegrityDetectsCorruption(t *testing.T) {
 	err = d.DownloadManifest(t.Context(), m, make([]byte, 32), opts)
 	if err == nil {
 		t.Fatalf("expected corrupted file to be detected in -i mode, but it falsely succeeded")
+	}
+}
+
+func TestFilteredDownloadDoesNotCommit(t *testing.T) {
+	dir := t.TempDir()
+	state := storage.LoadState(dir)
+	downloader := engine.NewDownloader(nil, nil, state)
+	m := &manifest.DepotManifest{
+		Metadata: &manifest.ContentManifestMetadata{DepotID: 1, GidManifest: 2},
+		Files:    []*manifest.FileMapping{{Filename: "game.bin"}},
+	}
+	if err := downloader.DownloadManifest(t.Context(), m, nil, engine.DownloadOptions{
+		OutputDir: dir, RegexPattern: "^absent$",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, installed := state.GetInstalledGid(1); installed {
+		t.Fatal("filtered download committed an installation")
+	}
+}
+
+func TestVerifyIntegrityChecksSHAWhenNoChunksNeedRepair(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("existing content")
+	if err := os.WriteFile(filepath.Join(dir, "game.bin"), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	state := storage.LoadState(dir)
+	downloader := engine.NewDownloader(nil, nil, state)
+	m := &manifest.DepotManifest{
+		Metadata: &manifest.ContentManifestMetadata{DepotID: 1, GidManifest: 2},
+		Files: []*manifest.FileMapping{{
+			Filename:   "game.bin",
+			Size:       uint64(len(data)),
+			ShaContent: sha1Bytes([]byte("different file")),
+			Chunks:     []*manifest.ChunkData{makeDummyChunk(data, 0)},
+		}},
+	}
+	if err := downloader.DownloadManifest(t.Context(), m, nil, engine.DownloadOptions{
+		OutputDir: dir, VerifyIntegrity: true,
+	}); err == nil {
+		t.Fatal("verification accepted a file with a mismatched SHA-1")
+	}
+	if _, installed := state.GetInstalledGid(1); installed {
+		t.Fatal("verification failure committed an installation")
+	}
+}
+
+func TestResumeDoesNotSkipRepeatedChunkInMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("repeated chunk")
+	if err := os.WriteFile(filepath.Join(dir, "first.bin"), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	chunk := makeDummyChunk(data, 0)
+	state := storage.LoadState(dir)
+	tracker, err := state.NewProgressTracker(1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.Record(chunk.ShaHex())
+	tracker.Record(`"first.bin":0:` + chunk.ShaHex())
+	tracker.Close()
+
+	m := &manifest.DepotManifest{
+		Metadata: &manifest.ContentManifestMetadata{DepotID: 1, GidManifest: 2},
+		Files: []*manifest.FileMapping{
+			{Filename: "first.bin", Size: uint64(len(data)), Chunks: []*manifest.ChunkData{chunk}},
+			{Filename: "second.bin", Size: uint64(len(data)), Chunks: []*manifest.ChunkData{chunk}},
+		},
+	}
+	downloader := engine.NewDownloader(nil, nil, state)
+	// With no CDN available, requesting the missing chunk must fail.
+	if err := downloader.DownloadManifest(t.Context(), m, nil, engine.DownloadOptions{OutputDir: dir}); err == nil {
+		t.Fatal("resume skipped the chunk in the missing file")
 	}
 }

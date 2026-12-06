@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -69,6 +70,10 @@ type chunkWorkItem struct {
 	filename string
 }
 
+func chunkProgressKey(filename string, chunk *manifest.ChunkData) string {
+	return fmt.Sprintf("%q:%d:%s", filename, chunk.Offset, chunk.ShaHex())
+}
+
 func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotManifest, depotKey []byte, opt DownloadOptions) error {
 	depotID := m.Metadata.DepotID
 	gid := m.Metadata.GidManifest
@@ -81,9 +86,26 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return fmt.Errorf("failed to create output dir %s: %w", outputDir, err)
 	}
+	root, err := os.OpenRoot(outputDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if info, err := root.Lstat(storage.StateDirName); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("expected a directory at %q", storage.StateDirName)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 
 	// 1. Load previous installed manifest to detect incremental changes
 	oldManifest, _ := d.stateStore.LoadInstalledManifest(depotID)
+	if oldManifest != nil && oldManifest.FilenamesEncrypted {
+		if err := oldManifest.DecryptFilenames(depotKey); err != nil {
+			oldManifest = nil
+		}
+	}
 	oldFileMap := make(map[string]*manifest.FileMapping)
 	if oldManifest != nil {
 		for _, f := range oldManifest.Files {
@@ -103,15 +125,14 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 
 	// 2. Load progress cache (instant resume for HDD without scanning gigabytes of files)
 	// ONLY use fast resume cache when -i (VerifyIntegrity) is FALSE!
-	var completedChunks map[string]bool
-	hasResumeCache := false
-	if !opt.VerifyIntegrity {
-		completedChunks = d.stateStore.LoadProgress(depotID, gid)
-		hasResumeCache = len(completedChunks) > 0
-		if hasResumeCache {
-			log.Printf("[Downloader] Found resume cache with %d previously completed chunk(s). Fast resuming without disk scanning...", len(completedChunks))
+	completedChunks := d.stateStore.LoadProgress(depotID, gid)
+	if len(completedChunks) > 0 {
+		if err := d.discardStaleProgress(root, m, patternRegexp, completedChunks); err != nil {
+			return err
 		}
-	} else {
+	}
+	if opt.VerifyIntegrity {
+		completedChunks = nil
 		log.Printf("[Verify] Integrity verification mode enabled (-i): validating files on disk against manifest...")
 	}
 	progressTracker, err := d.stateStore.NewProgressTracker(depotID, gid)
@@ -126,6 +147,7 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 	var totalBytes uint64
 	var pendingChunks []*chunkWorkItem
 	var openFiles []*os.File
+	var filesToVerify []*manifest.FileMapping
 	defer func() {
 		for _, f := range openFiles {
 			_ = f.Close()
@@ -133,30 +155,49 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 	}()
 
 	for _, fileEntry := range m.Files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		cleanName := filepath.Clean(fileEntry.Filename)
 
 		if patternRegexp != nil && !patternRegexp.MatchString(fileEntry.Filename) {
 			continue
 		}
 
-		targetPath := filepath.Join(outputDir, cleanName)
-
-		if fileEntry.IsDirectory() {
-			_ = os.MkdirAll(targetPath, 0755)
-			continue
+		stateDir := strings.ToLower(storage.StateDirName)
+		lowerName := strings.ToLower(cleanName)
+		if !filepath.IsLocal(cleanName) || cleanName == "." || lowerName == stateDir ||
+			strings.HasPrefix(lowerName, stateDir+string(filepath.Separator)) {
+			return fmt.Errorf("invalid manifest path %q", fileEntry.Filename)
 		}
 
-		if fileEntry.IsSymlink() {
-			_ = os.Remove(targetPath)
-			if fileEntry.Linktarget != "" {
-				_ = os.Symlink(fileEntry.Linktarget, targetPath)
+		if fileEntry.IsDirectory() {
+			if err := root.MkdirAll(cleanName, 0755); err != nil {
+				return err
 			}
 			continue
 		}
 
-		// Ensure parent directory exists
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(cleanName), 0755); err != nil {
 			return err
+		}
+
+		if fileEntry.IsSymlink() {
+			linkTarget := filepath.FromSlash(fileEntry.Linktarget)
+			if linkTarget == "" || filepath.IsAbs(linkTarget) || filepath.VolumeName(linkTarget) != "" ||
+				!filepath.IsLocal(filepath.Join(filepath.Dir(cleanName), linkTarget)) {
+				return fmt.Errorf("invalid link target for %q", cleanName)
+			}
+			if err := root.Remove(cleanName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err := root.Symlink(linkTarget, cleanName); err != nil {
+				return err
+			}
+			continue
+		}
+		if int64(fileEntry.Size) < 0 {
+			return fmt.Errorf("file %q exceeds supported size", cleanName)
 		}
 
 		totalBytes += fileEntry.Size
@@ -164,7 +205,13 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 		// Incremental / Already installed check:
 		// If depot was already installed and committed with this manifest (or an older manifest where files match),
 		// skip already completed files with matching size. ONLY if -i is not requested.
-		fi, statErr := os.Stat(targetPath)
+		fi, statErr := root.Lstat(cleanName)
+		if statErr == nil && !fi.Mode().IsRegular() {
+			return fmt.Errorf("expected a regular file at %q", cleanName)
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
 		if statErr == nil && uint64(fi.Size()) == fileEntry.Size && !opt.VerifyIntegrity {
 			if oldManifest != nil {
 				if oldManifest.Metadata.GidManifest == m.Metadata.GidManifest {
@@ -184,11 +231,11 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 		// If verifying integrity (-i) and file exists with matching size and ShaContent:
 		fileFullyValid := false
 		if opt.VerifyIntegrity && statErr == nil && uint64(fi.Size()) == fileEntry.Size && len(fileEntry.ShaContent) > 0 {
-			if err := verifyFileSha1(targetPath, fileEntry.ShaContent); err == nil {
+			if err := verifyFileSha1(root, cleanName, fileEntry.ShaContent); err == nil {
 				fileFullyValid = true
 				if progressTracker != nil {
 					for _, chunk := range fileEntry.Chunks {
-						progressTracker.Record(chunk.ShaHex())
+						progressTracker.Record(chunkProgressKey(cleanName, chunk))
 					}
 				}
 			} else {
@@ -198,35 +245,39 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 
 		if fileFullyValid {
 			if fileEntry.IsExecutable() {
-				_ = os.Chmod(targetPath, 0755)
+				_ = root.Chmod(cleanName, 0755)
 			}
 			continue
 		}
+		if opt.VerifyIntegrity && len(fileEntry.ShaContent) > 0 {
+			filesToVerify = append(filesToVerify, fileEntry)
+		}
 
 		// Open file for random writes
-		f, err := os.OpenFile(targetPath, os.O_RDWR|os.O_CREATE, 0644)
+		f, err := root.OpenFile(cleanName, os.O_RDWR|os.O_CREATE, 0644)
 		if err != nil {
-			return fmt.Errorf("failed to open %s: %w", targetPath, err)
+			return fmt.Errorf("failed to open %s: %w", cleanName, err)
 		}
 		openFiles = append(openFiles, f)
 
 		// Set or truncate to expected size
 		if statErr != nil || uint64(fi.Size()) != fileEntry.Size {
 			if err := f.Truncate(int64(fileEntry.Size)); err != nil {
-				return fmt.Errorf("failed to truncate %s: %w", targetPath, err)
+				return fmt.Errorf("failed to truncate %s: %w", cleanName, err)
 			}
 		}
 
+		firstFileChunk := len(pendingChunks)
 		// Plan chunks: Check existing chunks for breakpoint resume or integrity repair
 		for _, chunk := range fileEntry.Chunks {
-			shaHex := chunk.ShaHex()
+			if chunk.Offset > fileEntry.Size || uint64(chunk.CbOriginal) > fileEntry.Size-chunk.Offset {
+				return fmt.Errorf("chunk outside file %q at offset %d", cleanName, chunk.Offset)
+			}
+			progressKey := chunkProgressKey(cleanName, chunk)
 			needDownload := true
 
-			if hasResumeCache {
-				// Fast path 1: Instant memory cache lookup (0 disk I/O! 100% RAM, instant on HDD)
-				if completedChunks[shaHex] {
-					needDownload = false
-				}
+			if statErr == nil && uint64(fi.Size()) == fileEntry.Size && completedChunks[progressKey] {
+				needDownload = false
 			} else if statErr == nil && fi.Size() >= int64(chunk.Offset+uint64(chunk.CbOriginal)) {
 				// Fallback 2: On-disk physical Adler32 verification (when no resume cache or in -i mode)
 				buf := make([]byte, chunk.CbOriginal)
@@ -236,7 +287,7 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 						// Chunk already intact on disk!
 						needDownload = false
 						if progressTracker != nil {
-							progressTracker.Record(shaHex)
+							progressTracker.Record(progressKey)
 						}
 					}
 				}
@@ -248,38 +299,89 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 					depotKey: depotKey,
 					chunk:    chunk,
 					file:     f,
-					filename: fileEntry.Filename,
+					filename: cleanName,
 				})
 			}
 		}
 
 		if fileEntry.IsExecutable() {
-			_ = os.Chmod(targetPath, 0755)
+			_ = root.Chmod(cleanName, 0755)
+		}
+		if len(pendingChunks) == firstFileChunk {
+			openFiles = openFiles[:len(openFiles)-1]
+			if err := f.Close(); err != nil {
+				return err
+			}
 		}
 	}
 
 	log.Printf("[Downloader] Depot %d planned: Total size: %s, Chunks to download: %d",
 		depotID, formatBytes(totalBytes), len(pendingChunks))
 
-	if len(pendingChunks) == 0 {
-		if opt.VerifyIntegrity {
-			log.Printf("[Verify] Depot %d verification passed: 100%% validated! All files match manifest.", depotID)
-		} else {
-			log.Printf("[Downloader] Depot %d is already fully up to date! Committing state.", depotID)
+	if len(pendingChunks) > 0 {
+		if err := d.downloadChunks(ctx, pendingChunks, opt, totalBytes, progressTracker); err != nil {
+			return err
 		}
-		if progressTracker != nil {
-			progressTracker.Close()
-			progressTracker = nil
+	}
+	for len(openFiles) > 0 {
+		last := len(openFiles) - 1
+		file := openFiles[last]
+		openFiles = openFiles[:last]
+		if err := file.Close(); err != nil {
+			return err
 		}
-		_ = d.stateStore.CommitDepot(depotID, gid, m.RawData)
-		return nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if opt.VerifyIntegrity {
-		log.Printf("[Verify] Depot %d verification detected %d missing/corrupted chunk(s). Downloading repair chunks...", depotID, len(pendingChunks))
+		for _, f := range filesToVerify {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := verifyFileSha1(root, filepath.Clean(f.Filename), f.ShaContent); err != nil {
+				return fmt.Errorf("file verification failed for %s: %w", f.Filename, err)
+			}
+		}
+		log.Printf("[Verify] Depot %d verification passed.", depotID)
 	}
 
-	// 4. Download chunks concurrently
+	if patternRegexp == nil {
+		progressTracker.Close()
+		if err := d.stateStore.CommitDepot(depotID, gid, m.RawData); err != nil {
+			return fmt.Errorf("commit depot %d: %w", depotID, err)
+		}
+	}
+	log.Printf("[Downloader] Depot %d download completed successfully!", depotID)
+	return nil
+}
+
+func (d *Downloader) discardStaleProgress(root *os.Root, m *manifest.DepotManifest, pattern *regexp.Regexp, completed map[string]bool) error {
+	for _, file := range m.Files {
+		if file.IsDirectory() || file.IsSymlink() || (pattern != nil && !pattern.MatchString(file.Filename)) {
+			continue
+		}
+		name := filepath.Clean(file.Filename)
+		info, err := root.Lstat(name)
+		if err == nil && info.Mode().IsRegular() && uint64(info.Size()) == file.Size {
+			continue
+		}
+		for _, chunk := range file.Chunks {
+			if completed[chunkProgressKey(name, chunk)] {
+				path := d.stateStore.ProgressFilePath(m.Metadata.DepotID, m.Metadata.GidManifest)
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("discard stale progress: %w", err)
+				}
+				clear(completed)
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (d *Downloader) downloadChunks(ctx context.Context, pendingChunks []*chunkWorkItem, opt DownloadOptions, totalBytes uint64, progressTracker *storage.ProgressTracker) error {
 	threadNum := opt.ThreadNum
 	if threadNum <= 0 {
 		threadNum = 32
@@ -303,35 +405,33 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 	}
 	pb.add(alreadyCompleted)
 
-	chunkChan := make(chan *chunkWorkItem, len(pendingChunks))
-	for _, item := range pendingChunks {
-		chunkChan <- item
-	}
-	close(chunkChan)
-
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var next atomic.Uint64
 	var wg sync.WaitGroup
-	errChan := make(chan error, threadNum)
+	var firstErr error
+	var failOnce sync.Once
 
 	for i := 0; i < threadNum; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for item := range chunkChan {
-				select {
-				case <-ctx.Done():
+			for workerCtx.Err() == nil {
+				index := next.Add(1) - 1
+				if index >= uint64(len(pendingChunks)) {
 					return
-				default:
 				}
+				item := pendingChunks[index]
 
-				if err := d.downloadChunkWithRetry(ctx, item, opt.AppID, retryNum, pb); err != nil {
-					select {
-					case errChan <- err:
-					default:
-					}
+				if err := d.downloadChunkWithRetry(workerCtx, item, opt.AppID, retryNum); err != nil {
+					failOnce.Do(func() {
+						firstErr = fmt.Errorf("chunk download failed for %s: %w", item.filename, err)
+						cancel()
+					})
 					return
 				}
 				if progressTracker != nil {
-					progressTracker.Record(item.chunk.ShaHex())
+					progressTracker.Record(chunkProgressKey(item.filename, item.chunk))
 				}
 				pb.add(uint64(item.chunk.CbOriginal))
 			}
@@ -339,50 +439,16 @@ func (d *Downloader) DownloadManifest(ctx context.Context, m *manifest.DepotMani
 	}
 
 	wg.Wait()
-	close(errChan)
 	pb.finish()
 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
-	if err, ok := <-errChan; ok {
-		return fmt.Errorf("chunk download failed: %w", err)
-	}
-
-	// 5. Verification step if requested
-	if opt.VerifyIntegrity {
-		log.Printf("[Verify] Depot %d verifying repaired files...", depotID)
-		for _, f := range m.Files {
-			if f.IsDirectory() || f.IsSymlink() || len(f.ShaContent) == 0 {
-				continue
-			}
-			if patternRegexp != nil && !patternRegexp.MatchString(f.Filename) {
-				continue
-			}
-			targetPath := filepath.Join(outputDir, f.Filename)
-			if err := verifyFileSha1(targetPath, f.ShaContent); err != nil {
-				return fmt.Errorf("file verification failed for %s: %w", f.Filename, err)
-			}
-		}
-		log.Printf("[Verify] Depot %d verification passed: all files match manifest checksums (100%% OK).", depotID)
-	}
-
-	// 6. Commit state to .DepotDownloader (only when full manifest was targeted)
-	if patternRegexp == nil {
-		if progressTracker != nil {
-			progressTracker.Close()
-		}
-		if err := d.stateStore.CommitDepot(depotID, gid, m.RawData); err != nil {
-			log.Printf("[Downloader] Warning: failed to commit state for depot %d: %v", depotID, err)
-		}
-	}
-
-	log.Printf("[Downloader] Depot %d download completed successfully!", depotID)
-	return nil
+	return firstErr
 }
 
-func (d *Downloader) downloadChunkWithRetry(ctx context.Context, item *chunkWorkItem, appID uint32, maxRetries int, pb *progressBar) error {
+func (d *Downloader) downloadChunkWithRetry(ctx context.Context, item *chunkWorkItem, appID uint32, maxRetries int) error {
 	var lastErr error
 	shaHex := item.chunk.ShaHex()
 
@@ -484,11 +550,11 @@ func CleanupUnmatched(outputDir string, allowedFiles map[string]bool) (int, erro
 
 	err := filepath.Walk(outputDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil
+			return err
 		}
 		rel, err := filepath.Rel(outputDir, path)
 		if err != nil {
-			return nil
+			return err
 		}
 		relClean := filepath.Clean(rel)
 		if relClean == "." {
@@ -513,9 +579,10 @@ func CleanupUnmatched(outputDir string, allowedFiles map[string]bool) (int, erro
 
 		if !isAllowed {
 			log.Printf("[Cleanup] Removing unmatched file: %s", relClean)
-			if rmErr := os.Remove(path); rmErr == nil {
-				deletedCount++
+			if err := os.Remove(path); err != nil {
+				return err
 			}
+			deletedCount++
 		}
 		return nil
 	})
@@ -551,16 +618,15 @@ func CleanupUnmatched(outputDir string, allowedFiles map[string]bool) (int, erro
 	return deletedCount, nil
 }
 
-func verifyFileSha1(path string, expectedSha []byte) error {
-	f, err := os.Open(path)
+func verifyFileSha1(root *os.Root, path string, expectedSha []byte) error {
+	f, err := root.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
 	h := sha1.New()
-	buf := make([]byte, 2*1024*1024)
-	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+	if _, err := io.Copy(h, f); err != nil {
 		return err
 	}
 

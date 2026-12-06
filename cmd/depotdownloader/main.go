@@ -371,15 +371,27 @@ func main() {
 					break
 				}
 			}
-			if !isCurrent {
-				if installedManifest, err := stateStore.LoadInstalledManifest(depotID); err == nil && installedManifest != nil {
-					for _, f := range installedManifest.Files {
-						cleanName := filepath.Clean(f.Filename)
-						allowedFiles[cleanName] = true
-						if runtime.GOOS == "windows" {
-							allowedFiles[strings.ToLower(cleanName)] = true
-						}
-					}
+			if isCurrent {
+				continue
+			}
+			installedManifest, err := stateStore.LoadInstalledManifest(depotID)
+			if err != nil {
+				log.Fatalf("[Cleanup] Cannot read installed depot %d manifest: %v", depotID, err)
+			}
+			if installedManifest.FilenamesEncrypted {
+				key, ok := depotKeys[depotID]
+				if !ok {
+					log.Fatalf("[Cleanup] Missing key for installed depot %d", depotID)
+				}
+				if err := installedManifest.DecryptFilenames(key); err != nil {
+					log.Fatalf("[Cleanup] Cannot decrypt installed depot %d manifest: %v", depotID, err)
+				}
+			}
+			for _, f := range installedManifest.Files {
+				cleanName := filepath.Clean(f.Filename)
+				allowedFiles[cleanName] = true
+				if runtime.GOOS == "windows" {
+					allowedFiles[strings.ToLower(cleanName)] = true
 				}
 			}
 		}

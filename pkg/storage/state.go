@@ -98,10 +98,28 @@ func (s *StateStore) CommitDepot(depotID uint32, gid uint64, rawManifest []byte)
 	// 1. Cache current manifest
 	cachePath := s.ManifestCachePath(depotID, gid)
 	if len(rawManifest) > 0 {
-		_ = os.WriteFile(cachePath, rawManifest, 0644)
+		if err := writeAtomic(cachePath, rawManifest); err != nil {
+			return err
+		}
 	}
 
-	// 2. Remove obsolete manifest and progress files for this depot
+	depotKey := fmt.Sprintf("%d", depotID)
+	previous, existed := s.state.Depots[depotKey]
+	s.state.Depots[depotKey] = DepotState{Gid: gid, UpdatedUnix: time.Now().Unix()}
+	data, err := json.MarshalIndent(s.state, "", "  ")
+	if err == nil {
+		err = writeAtomic(s.statePath, data)
+	}
+	if err != nil {
+		if existed {
+			s.state.Depots[depotKey] = previous
+		} else {
+			delete(s.state.Depots, depotKey)
+		}
+		return err
+	}
+
+	// Retain previous manifests and progress until the installation is committed.
 	entries, _ := os.ReadDir(s.rootDir)
 	prefix := fmt.Sprintf("%d_", depotID)
 	currentName := filepath.Base(cachePath)
@@ -117,23 +135,27 @@ func (s *StateStore) CommitDepot(depotID uint32, gid uint64, rawManifest []byte)
 		}
 	}
 
-	// 3. Update depots.json
-	s.state.Depots[fmt.Sprintf("%d", depotID)] = DepotState{
-		Gid:         gid,
-		UpdatedUnix: time.Now().Unix(),
-	}
+	return nil
+}
 
-	data, err := json.MarshalIndent(s.state, "", "  ")
+func writeAtomic(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".depot-*")
 	if err != nil {
 		return err
 	}
-
-	tmpPath := s.statePath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(data)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}
-	_ = os.Remove(s.ProgressFilePath(depotID, gid))
-	return os.Rename(tmpPath, s.statePath)
+	return nil
 }
 
 func (s *StateStore) ProgressFilePath(depotID uint32, gid uint64) string {
